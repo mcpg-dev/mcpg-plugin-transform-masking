@@ -22,6 +22,9 @@ redaction enforced at the gateway rather than trusted to the backend.
 - Matches an exact field name, or a `prefix_*` pattern that covers every key starting with that prefix.
 - Replaces a string value with `mask_char` repeated `mask_length` times, regardless of the original length, so the redacted value leaks no length information.
 - Replaces every value inside a matched object or array, so redacting a container redacts all of it.
+- Reads a string value that holds JSON as JSON, and redacts the same fields in it. A tool result holds a backend's JSON answer as text, and an HTTP result holds the response body as a string.
+- Reports text that starts with `{` or `[` as a transform error when it is not complete JSON and the part that the plugin cannot read names a field to redact. With `on_error: fail`, the default, the gateway withholds such a result.
+- Applies the same rule to arguments under `strict` and `input_only`: a call is refused when an argument holds, for example, a piece of program code that starts with `{` and has a key such as `"password":`. Use `output_only` for a tool that takes such text.
 - Selects the side to redact through `policy`: `strict` covers both arguments and results, `input_only` covers arguments, `output_only` covers results.
 - Leaves a payload untouched when it does not parse as JSON, and reports an unusable config as a transform error.
 - Declares no `required_capabilities` — it performs no I/O and reads nothing beyond the value it is handed.
@@ -62,7 +65,7 @@ plugins:
 | `mask_char` | string | `"*"` | Replacement character for string values; only the first character is used. |
 | `mask_length` | integer | `8` | Number of `mask_char` characters in a redacted string. |
 | `preserve_type` | bool | `true` | Keep numbers and booleans as they are. Set `false` to replace them with `null`. |
-| `nested` | bool | `true` | Descend into nested objects. With `false`, only the top level of the payload is examined. |
+| `nested` | bool | `true` | Descend into nested objects and into JSON text. With `false`, only the top level of the payload is examined. |
 
 An empty or absent `redact_fields` is a config error, so the plugin cannot be
 deployed in a state where it silently redacts nothing. Config keys the plugin

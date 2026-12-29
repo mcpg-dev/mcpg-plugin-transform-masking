@@ -27,7 +27,9 @@
 //! - `strict` policy: masks both arguments (pre-dispatch) and results (post-dispatch)
 //! - `output_only` policy: masks only results (post-dispatch)
 //! - `input_only` policy: masks only arguments (pre-dispatch)
-//! - Nested object fields are searched recursively when `nested: true` (default)
+//! - Nested object fields are searched recursively when `nested: true` (default),
+//!   and so is JSON text in a string value
+//! - JSON text that is not complete and names a field to mask is an error
 //! - String values are replaced with `mask_char` repeated `mask_length` times
 //! - Non-string values (numbers, booleans) are replaced with null when `preserve_type`
 //!   is false, or kept as-is when `preserve_type` is true
@@ -84,17 +86,7 @@ impl Guest for MaskingPlugin {
             return TransformResult::Unchanged;
         }
 
-        match serde_json::from_str::<serde_json::Value>(&arguments) {
-            Ok(mut value) => {
-                let changed = mask_fields(&mut value, &cfg);
-                if changed {
-                    TransformResult::Modified(serde_json::to_string(&value).unwrap_or(arguments))
-                } else {
-                    TransformResult::Unchanged
-                }
-            }
-            Err(_) => TransformResult::Unchanged,
-        }
+        outcome(mask_payload(&arguments, &cfg))
     }
 
     fn transform_output(ctx: PluginContext, result: String, config: String) -> TransformResult {
@@ -109,17 +101,16 @@ impl Guest for MaskingPlugin {
             return TransformResult::Unchanged;
         }
 
-        match serde_json::from_str::<serde_json::Value>(&result) {
-            Ok(mut value) => {
-                let changed = mask_fields(&mut value, &cfg);
-                if changed {
-                    TransformResult::Modified(serde_json::to_string(&value).unwrap_or(result))
-                } else {
-                    TransformResult::Unchanged
-                }
-            }
-            Err(_) => TransformResult::Unchanged,
-        }
+        outcome(mask_payload(&result, &cfg))
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn outcome(masked: Result<Option<String>, String>) -> TransformResult {
+    match masked {
+        Ok(Some(payload)) => TransformResult::Modified(payload),
+        Ok(None) => TransformResult::Unchanged,
+        Err(message) => TransformResult::Error(message),
     }
 }
 
@@ -201,8 +192,28 @@ fn parse_config(json: &str) -> Result<MaskConfig, String> {
 // Masking logic
 // ---------------------------------------------------------------------------
 
+/// Mask one payload. `None` when nothing matched; an error when JSON text in
+/// it cannot be read to its end and the rest names a field to mask.
+fn mask_payload(payload: &str, cfg: &MaskConfig) -> Result<Option<String>, String> {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return Ok(None);
+    };
+    let changed = mask_fields(&mut value, cfg);
+    if cfg.nested && has_unread_field(&value, cfg) {
+        return Err("JSON text that names a field to mask is not complete".into());
+    }
+    Ok(changed.then(|| value.to_string()))
+}
+
 fn mask_fields(value: &mut serde_json::Value, cfg: &MaskConfig) -> bool {
     match value {
+        serde_json::Value::String(text) if cfg.nested => {
+            let Some(masked) = mask_json_text(text, cfg) else {
+                return false;
+            };
+            *text = masked;
+            true
+        }
         serde_json::Value::Object(map) => {
             let mut changed = false;
             // Collect keys that need masking (case-insensitive match).
@@ -238,6 +249,75 @@ fn mask_fields(value: &mut serde_json::Value, cfg: &MaskConfig) -> bool {
         }
         _ => false,
     }
+}
+
+/// The JSON documents at the start of `text`, each with the offset of its
+/// end. A tool result holds a JSON answer as text too, and one text can hold
+/// a document for each line or end with a remark.
+fn json_documents(text: &str) -> Vec<(serde_json::Value, usize)> {
+    if !text.trim_start().starts_with(['{', '[']) {
+        return Vec::new();
+    }
+    let mut stream = serde_json::Deserializer::from_str(text).into_iter();
+    let mut documents = Vec::new();
+    while let Some(Ok(document)) = stream.next() {
+        documents.push((document, stream.byte_offset()));
+    }
+    documents
+}
+
+/// `text` with the fields of its JSON documents masked, or `None` when none
+/// matched. The text between and after the documents stays.
+fn mask_json_text(text: &str, cfg: &MaskConfig) -> Option<String> {
+    let mut masked = String::with_capacity(text.len());
+    let mut changed = false;
+    let mut start = 0;
+    for (mut document, end) in json_documents(text) {
+        let raw = &text[start..end];
+        if mask_fields(&mut document, cfg) {
+            changed = true;
+            masked.push_str(&raw[..raw.len() - raw.trim_start().len()]);
+            masked.push_str(&document.to_string());
+        } else {
+            masked.push_str(raw);
+        }
+        start = end;
+    }
+    masked.push_str(&text[start..]);
+    changed.then_some(masked)
+}
+
+/// Whether a string in `value` starts as JSON, stops being JSON, and names a
+/// field to mask after that point.
+fn has_unread_field(value: &serde_json::Value, cfg: &MaskConfig) -> bool {
+    match value {
+        serde_json::Value::Object(map) => map.values().any(|item| has_unread_field(item, cfg)),
+        serde_json::Value::Array(items) => items.iter().any(|item| has_unread_field(item, cfg)),
+        serde_json::Value::String(text) if text.trim_start().starts_with(['{', '[']) => {
+            let documents = json_documents(text);
+            let end = documents.last().map_or(0, |(_, end)| *end);
+            names_field(&text[end..], cfg)
+                || documents
+                    .iter()
+                    .any(|(document, _)| has_unread_field(document, cfg))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `text` holds a JSON object key that matches a redact pattern. The
+/// quotes of a key inside a JSON string have backslashes in front.
+fn names_field(text: &str, cfg: &MaskConfig) -> bool {
+    text.match_indices(':').any(|(colon, _)| {
+        let Some(key) = text[..colon].trim_end().strip_suffix('"') else {
+            return false;
+        };
+        let key = key.trim_end_matches('\\');
+        let key = key[key.rfind('"').map_or(0, |quote| quote + 1)..].to_lowercase();
+        cfg.redact_fields
+            .iter()
+            .any(|field| field_matches(&key, field))
+    })
 }
 
 /// Check if a field key matches a redact pattern.
@@ -425,6 +505,78 @@ mod tests {
         });
         let changed = mask_fields(&mut val, &cfg);
         assert!(!changed); // ssn is nested, but nested=false
+    }
+
+    fn masked(payload: serde_json::Value, cfg: &MaskConfig) -> Result<Option<String>, String> {
+        mask_payload(&payload.to_string(), cfg)
+    }
+
+    #[test]
+    fn masks_json_text_with_and_without_a_structured_value() {
+        let answer = serde_json::json!({ "name": "Ada", "ssn": "123-45-6789" });
+        let text = serde_json::json!({ "type": "text", "text": answer.to_string() });
+        for result in [
+            serde_json::json!({ "content": [text], "isError": false }),
+            serde_json::json!({ "content": [text], "structuredContent": answer }),
+        ] {
+            let result = masked(result, &test_config()).unwrap().expect("a match");
+            assert!(!result.contains("123-45-6789"), "{result}");
+            assert!(result.contains("********") && result.contains("Ada"));
+        }
+    }
+
+    #[test]
+    fn masks_json_in_json_text() {
+        let body = serde_json::json!({ "ssn": "123-45-6789" }).to_string();
+        let answer = serde_json::json!({ "status": 200, "body": body });
+        let result = serde_json::json!({ "content": [{ "text": answer.to_string() }] });
+        let result = masked(result, &test_config()).unwrap().expect("a match");
+        assert!(!result.contains("123-45-6789"), "{result}");
+    }
+
+    #[test]
+    fn keeps_the_text_around_and_between_documents() {
+        let text = "{\"ssn\":\"1\"}\n{\"id\": 2}\n[response truncated]";
+        assert_eq!(
+            mask_json_text(text, &test_config()).unwrap(),
+            "{\"ssn\":\"********\"}\n{\"id\": 2}\n[response truncated]"
+        );
+    }
+
+    #[test]
+    fn incomplete_json_text_that_names_a_field_is_an_error() {
+        let cfg = test_config();
+        for text in [
+            r#"{"name":"Ada","ssn":"123-45-67"#,
+            "{\"id\":1}\n{\"SSN\" : \"123",
+            r#"{"body":"{\"ssn\":\"123"#,
+        ] {
+            assert!(masked(serde_json::json!({ "text": text }), &cfg).is_err());
+        }
+        let complete = r#"{"ssn":"123"}"#;
+        assert!(masked(serde_json::json!({ "text": complete }), &cfg).is_ok());
+    }
+
+    #[test]
+    fn other_text_stays() {
+        let cfg = test_config();
+        for text in [
+            "the ssn: field is empty",
+            "[note] see below",
+            r#"{"name":"Ada"#,
+            r#"{"name": "Ada"}"#,
+            "42",
+        ] {
+            assert_eq!(masked(serde_json::json!({ "text": text }), &cfg), Ok(None));
+        }
+    }
+
+    #[test]
+    fn nested_false_leaves_json_text() {
+        let mut cfg = test_config();
+        cfg.nested = false;
+        let payload = serde_json::json!({ "text": r#"{"ssn":"123"}"# });
+        assert_eq!(masked(payload, &cfg), Ok(None));
     }
 
     #[test]
